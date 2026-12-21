@@ -293,6 +293,6 @@ This project uses [changesets](https://github.com/changesets/changesets) to mana
 1. In every PR with a user-facing change, add a changeset: `pnpm exec changeset`. Pick `patch`, `minor` or `major` and describe the change. Commit the generated `.changeset/*.md` file.
 2. On merge to `main`, the [Release workflow](.github/workflows/release.yml) opens/updates a `Release [changeset]` PR. It bumps the version, updates `CHANGELOG.md` and rebuilds the CLI bundle in `test-runner/dist`.
 3. Merging the release PR creates the `vX.Y.Z` git tag and the GitHub release.
-4. Publishing the release runs the [Publish Docker image workflow](.github/workflows/publish-image.yml), which pushes `ghcr.io/fingerprintjs/mock-warden:vX.Y.Z` and moves `latest`. To publish an existing release again, run the workflow manually with its tag.
+4. Publishing the release runs the [Publish Docker image workflow](.github/workflows/publish-image.yml), which pushes `ghcr.io/fingerprintjs/mock-warden:vX.Y.Z` and moves `latest`. To publish a release again, run the workflow manually from its tag (**Use workflow from** → **Tags** → `vX.Y.Z`): it refuses to run from a branch. `latest` always points at the newest release, even when runs overlap.
 
 The CLI bundle (`test-runner/dist`) is committed because consumers run it straight from git. Rebuild it locally with `pnpm build:test-runner`.

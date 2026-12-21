@@ -6,23 +6,20 @@ name: Publish Docker image
 on:
   release:
     types: [published]
+  # Run it from the release tag (Use workflow from > Tags), so that the build provenance
+  # records the tag and its commit: it comes from the run's ref, not from what is checked out.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to build and publish, e.g. v0.9.0'
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-image-${{ github.event.release.tag_name || inputs.tag }}
+  group: publish-image-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/fingerprintjs/mock-warden
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   resolve:
@@ -33,10 +30,15 @@ jobs:
       sha_short: ${{ steps.resolve.outputs.sha_short }}
       version: ${{ steps.resolve.outputs.version }}
       build_time: ${{ steps.resolve.outputs.build_time }}
-      is_latest: ${{ steps.resolve.outputs.is_latest }}
     steps:
       - name: Validate tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
         run: |
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::Run this workflow from a release tag, not from the '${TAG}' branch"
+            exit 1
+          fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::'$TAG' is not a release tag like v1.2.3"
             exit 1
@@ -45,16 +47,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Resolve commit and tags
         id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+
+          # The provenance records the run's commit: refuse a tag that moved since the run started.
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::${TAG} points at ${SHA}, but this run is for ${GITHUB_SHA}"
+            exit 1
+          fi
 
           # Only publish releases cut from main: a tag on any other commit is refused.
           if ! git merge-base --is-ancestor "$SHA" origin/main; then
@@ -62,19 +68,13 @@ jobs:
             exit 1
           fi
 
-          # Move `latest` only when this is the repository's latest release, so that
-          # re-publishing an older release does not roll `latest` back.
-          LATEST_RELEASE=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
-          if [[ "$LATEST_RELEASE" == "$TAG" ]]; then IS_LATEST=true; else IS_LATEST=false; fi
-
           {
             echo "sha=$SHA"
             echo "sha_short=${SHA:0:12}"
             echo "version=${TAG#v}"
             echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "is_latest=$IS_LATEST"
           } >> "$GITHUB_OUTPUT"
-          echo "Publishing ${TAG} (${SHA}), latest: ${IS_LATEST}"
+          echo "Publishing ${TAG} (${SHA})"
 
   build:
     name: Build (${{ matrix.arch }})
@@ -180,13 +180,7 @@ jobs:
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
           VERSION: ${{ needs.resolve.outputs.version }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          IS_LATEST: ${{ needs.resolve.outputs.is_latest }}
         run: |
-          TAGS=(-t "${IMAGE}:${TAG}")
-          if [[ "$IS_LATEST" == "true" ]]; then
-            TAGS+=(-t "${IMAGE}:latest")
-          fi
-
           SOURCES=()
           for digest in *; do
             SOURCES+=("${IMAGE}@sha256:${digest}")
@@ -194,7 +188,7 @@ jobs:
 
           # Index annotations: GHCR links the package to this repository and shows its
           # description from these.
-          docker buildx imagetools create "${TAGS[@]}" \
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" \
             --annotation "index:org.opencontainers.image.source=${SOURCE}" \
             --annotation "index:org.opencontainers.image.description=Mock server for running E2E tests for Fingerprint proxy integrations" \
             --annotation "index:org.opencontainers.image.licenses=ISC" \
@@ -218,16 +212,73 @@ jobs:
       - name: Summary
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
-          IS_LATEST: ${{ needs.resolve.outputs.is_latest }}
         run: |
           {
             echo "### Published \`${IMAGE}:${TAG}\`"
             echo
             echo "- Digest: \`${DIGEST}\`"
             echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
-            echo "- Also tagged \`latest\`: ${IS_LATEST}"
             echo
             echo '```bash'
             echo "docker pull ${IMAGE}@${DIGEST}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  update-latest:
+    name: Update latest tag
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # One run at a time across all releases. Each run points `latest` at the newest release,
+    # whichever release it was started for, so overlapping runs can't roll `latest` back, and
+    # a waiting run that GitHub cancels in favour of a newer one loses nothing.
+    concurrency:
+      group: publish-image-latest
+      cancel-in-progress: false
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest_of() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty'
+          }
+
+          # The newest release that isn't a draft or a prerelease
+          LATEST_RELEASE=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+
+          TARGET=$(digest_of "${IMAGE}:${LATEST_RELEASE}" || true)
+          if [[ -z "$TARGET" ]]; then
+            echo "::notice::${IMAGE}:${LATEST_RELEASE} isn't published yet: its own run will update latest"
+            exit 0
+          fi
+
+          CURRENT=$(digest_of "${IMAGE}:latest" || true)
+          if [[ "$CURRENT" == "$TARGET" ]]; then
+            echo "latest already points at ${LATEST_RELEASE} (${TARGET})"
+            exit 0
+          fi
+
+          # One source and no annotations: buildx copies the index as it is, so `latest` has the
+          # same digest as the release tag, and its provenance attestation applies to it too.
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${TARGET}"
+
+          NEW=$(digest_of "${IMAGE}:latest")
+          if [[ "$NEW" != "$TARGET" ]]; then
+            echo "::error::latest is ${NEW}, expected ${TARGET}"
+            exit 1
+          fi
+
+          echo "### \`latest\` now points at \`${LATEST_RELEASE}\` (\`${TARGET}\`)" >> "$GITHUB_STEP_SUMMARY"
