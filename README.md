@@ -260,7 +260,31 @@ To run this project using Docker Compose, follow these steps:
      ```
    - This command will rebuild the app service with your changes and restart it, without affecting the ngrok service
 
+## Docker image
 
+Every release publishes a public image to GitHub Container Registry, for `linux/amd64` and `linux/arm64`:
+
+- `ghcr.io/fingerprintjs/mock-warden:vX.Y.Z`: the release with that tag, see [releases](https://github.com/fingerprintjs/dx-team-mock-for-proxy-integrations-e2e-tests/releases).
+- `ghcr.io/fingerprintjs/mock-warden:latest`: the latest release.
+
+It can be pulled without logging in:
+
+```bash
+docker pull ghcr.io/fingerprintjs/mock-warden:latest
+docker run --rm -p 3000:3000 ghcr.io/fingerprintjs/mock-warden:latest
+```
+
+The container runs as the unprivileged `node` user and listens on `PORT` (default `3000`). Mock Warden reports its public IP addresses to the tests: set `PUBLIC_IPV4_ADDRESS` and `PUBLIC_IPV6_ADDRESS`, or `IPV4_ADDRESS_PROVIDER` and `IPV6_ADDRESS_PROVIDER` (for example `https://ipv4.icanhazip.com` and `https://ipv6.icanhazip.com`). The IPv6 tests also need the container to have IPv6 egress, e.g. `--network=host` on a host with IPv6. `LOG_LEVEL` and `LOG_FORMAT` work as described in [Logging](#logging).
+
+Each image is signed with a [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds). Check that an image was built by this repository's workflow with:
+
+```bash
+gh attestation verify oci://ghcr.io/fingerprintjs/mock-warden:vX.Y.Z \
+  --repo fingerprintjs/dx-team-mock-for-proxy-integrations-e2e-tests \
+  --signer-workflow fingerprintjs/dx-team-mock-for-proxy-integrations-e2e-tests/.github/workflows/publish-image.yml
+```
+
+The image is built by the [Publish Docker image workflow](.github/workflows/publish-image.yml) on GitHub-hosted runners, with the workflow's own `GITHUB_TOKEN` only.
 
 ## Releasing
 
@@ -269,5 +293,6 @@ This project uses [changesets](https://github.com/changesets/changesets) to mana
 1. In every PR with a user-facing change, add a changeset: `pnpm exec changeset`. Pick `patch`, `minor` or `major` and describe the change. Commit the generated `.changeset/*.md` file.
 2. On merge to `main`, the [Release workflow](.github/workflows/release.yml) opens/updates a `Release [changeset]` PR. It bumps the version, updates `CHANGELOG.md` and rebuilds the CLI bundle in `test-runner/dist`.
 3. Merging the release PR creates the `vX.Y.Z` git tag and the GitHub release.
+4. Publishing the release runs the [Publish Docker image workflow](.github/workflows/publish-image.yml), which pushes `ghcr.io/fingerprintjs/mock-warden:vX.Y.Z` and moves `latest`. To publish a release again, run the workflow manually from its tag (**Use workflow from** → **Tags** → `vX.Y.Z`): it refuses to run from a branch. `latest` always points at the newest release, even when runs overlap.
 
 The CLI bundle (`test-runner/dist`) is committed because consumers run it straight from git. Rebuild it locally with `pnpm build:test-runner`.

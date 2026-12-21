@@ -1,0 +1,284 @@
+# Builds the Mock Warden image and publishes it to GHCR.
+#
+# Runs on GitHub-hosted runners with the workflow's own GITHUB_TOKEN only.
+name: Publish Docker image
+
+on:
+  release:
+    types: [published]
+  # Run it from the release tag (Use workflow from > Tags), so that the build provenance
+  # records the tag and its commit: it comes from the run's ref, not from what is checked out.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-image-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/fingerprintjs/mock-warden
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  resolve:
+    name: Resolve release
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      sha_short: ${{ steps.resolve.outputs.sha_short }}
+      version: ${{ steps.resolve.outputs.version }}
+      build_time: ${{ steps.resolve.outputs.build_time }}
+    steps:
+      - name: Validate tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::Run this workflow from a release tag, not from the '${TAG}' branch"
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag like v1.2.3"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve commit and tags
+        id: resolve
+        run: |
+          SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+
+          # The provenance records the run's commit: refuse a tag that moved since the run started.
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::${TAG} points at ${SHA}, but this run is for ${GITHUB_SHA}"
+            exit 1
+          fi
+
+          # Only publish releases cut from main: a tag on any other commit is refused.
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::${TAG} (${SHA}) is not on main"
+            exit 1
+          fi
+
+          {
+            echo "sha=$SHA"
+            echo "sha_short=${SHA:0:12}"
+            echo "version=${TAG#v}"
+            echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing ${TAG} (${SHA})"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Native runners for both architectures: no QEMU emulation.
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushed by digest only: the publish job tags the multi-arch index.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            GIT_SHA=${{ needs.resolve.outputs.sha_short }}
+            BUILD_TIME=${{ needs.resolve.outputs.build_time }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=mock-warden
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.created=${{ needs.resolve.outputs.build_time }}
+          # The publish job attests the image with GitHub artifact attestations instead.
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish multi-arch image
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push the multi-arch index
+        id: index
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          SOURCES=()
+          for digest in *; do
+            SOURCES+=("${IMAGE}@sha256:${digest}")
+          done
+
+          # Index annotations: GHCR links the package to this repository and shows its
+          # description from these.
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+            --annotation "index:org.opencontainers.image.source=${SOURCE}" \
+            --annotation "index:org.opencontainers.image.description=Mock server for running E2E tests for Fingerprint proxy integrations" \
+            --annotation "index:org.opencontainers.image.licenses=ISC" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${SHA}" \
+            "${SOURCES[@]}"
+
+          DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}"
+
+      # Lets anyone pulling the image verify that it was built by this workflow:
+      # gh attestation verify oci://<image>@<digest> --repo <this repo> --signer-workflow <this workflow>
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          {
+            echo "### Published \`${IMAGE}:${TAG}\`"
+            echo
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo
+            echo '```bash'
+            echo "docker pull ${IMAGE}@${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  update-latest:
+    name: Update latest tag
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # One run at a time across all releases. Each run points `latest` at the newest release,
+    # whichever release it was started for, so overlapping runs can't roll `latest` back, and
+    # a waiting run that GitHub cancels in favour of a newer one loses nothing.
+    concurrency:
+      group: publish-image-latest
+      cancel-in-progress: false
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest_of() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty'
+          }
+
+          # The newest release that isn't a draft or a prerelease
+          LATEST_RELEASE=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+
+          TARGET=$(digest_of "${IMAGE}:${LATEST_RELEASE}" || true)
+          if [[ -z "$TARGET" ]]; then
+            echo "::notice::${IMAGE}:${LATEST_RELEASE} isn't published yet: its own run will update latest"
+            exit 0
+          fi
+
+          CURRENT=$(digest_of "${IMAGE}:latest" || true)
+          if [[ "$CURRENT" == "$TARGET" ]]; then
+            echo "latest already points at ${LATEST_RELEASE} (${TARGET})"
+            exit 0
+          fi
+
+          # One source and no annotations: buildx copies the index as it is, so `latest` has the
+          # same digest as the release tag, and its provenance attestation applies to it too.
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${TARGET}"
+
+          NEW=$(digest_of "${IMAGE}:latest")
+          if [[ "$NEW" != "$TARGET" ]]; then
+            echo "::error::latest is ${NEW}, expected ${TARGET}"
+            exit 1
+          fi
+
+          echo "### \`latest\` now points at \`${LATEST_RELEASE}\` (\`${TARGET}\`)" >> "$GITHUB_STEP_SUMMARY"
