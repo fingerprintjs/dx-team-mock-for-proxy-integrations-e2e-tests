@@ -1,6 +1,5 @@
 # Use ARG to define the node version
 ARG NODE_VERSION=24
-ARG NODE_ENV=production
 
 # Use the Node.js version specified by NODE_VERSION
 FROM node:${NODE_VERSION}-alpine AS builder
@@ -27,10 +26,12 @@ RUN pnpm install --frozen-lockfile
 # Copy the rest of the application code
 COPY . .
 
-# Build the application
-RUN pnpm run build
+# Build the application, then drop the dev dependencies so they don't ship in the image
+RUN pnpm run build && pnpm prune --prod --ignore-scripts
 
 FROM node:${NODE_VERSION}-alpine AS mock-warden-worker
+
+ENV NODE_ENV=production
 
 WORKDIR /app
 
@@ -39,6 +40,9 @@ COPY --from=builder /app/dist /app/dist
 COPY --from=builder /app/views /app/views
 COPY --from=builder /app/package.json /app/package.json
 COPY --from=builder /app/build-info.json /app/build-info.json
+
+# Run as the unprivileged user of the node image. The app files stay owned by root, so the app can't change them.
+USER node
 
 # Expose the port the app runs on
 EXPOSE 3000
